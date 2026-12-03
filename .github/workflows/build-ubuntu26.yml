@@ -16,6 +16,7 @@ jobs:
   build-ubuntu:
     name: Build All-in-One .deb (Ubuntu 26.04 amd64)
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
 
     steps:
       - name: Install build dependencies and clean apt cache
@@ -69,7 +70,7 @@ jobs:
           DESTDIR="$PWD/pkg-root" cmake --install build
           test -x pkg-root/usr/libexec/softether/vpnserver/vpnserver
 
-          # Remove upstream default root-privileged systemd units
+          # Remove upstream root-privileged systemd units
           rm -f pkg-root/lib/systemd/system/softether-*.service
           rm -f pkg-root/usr/lib/systemd/system/softether-*.service
 
@@ -102,7 +103,7 @@ jobs:
           LogsDirectory=softether
           LogsDirectoryMode=0750
 
-          # Minimal capabilities for TAP devices, local bridge, and ports < 1024
+          # Minimal Linux capabilities for TAP devices, local bridge, and ports < 1024
           CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_BROADCAST
           AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_BROADCAST
 
@@ -148,19 +149,23 @@ jobs:
 
           fetch_cert() {
             local name="$1"
-            local url="$2"
+            shift
             local tmp="cert-tmp/${name}.raw"
             local out="${CERT_DIR}/${name}.pem"
-            if curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$tmp"; then
-              if grep -q "BEGIN CERTIFICATE" "$tmp"; then
-                openssl x509 -in "$tmp" -out "$out"
-              else
-                openssl x509 -inform der -in "$tmp" -out "$out"
+            local url
+            for url in "$@"; do
+              if curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$tmp"; then
+                if grep -q "BEGIN CERTIFICATE" "$tmp"; then
+                  openssl x509 -in "$tmp" -out "$out"
+                else
+                  openssl x509 -inform der -in "$tmp" -out "$out"
+                fi
+                echo "Packed ${name}.pem: $(openssl x509 -in "$out" -noout -subject -enddate | tr '\n' ' ')"
+                return 0
               fi
-              echo "Packed cert ${name}.pem: $(openssl x509 -in "$out" -noout -subject -enddate | tr '\n' ' ')"
-            else
-              echo "Warning: skipped ${name} (${url})"
-            fi
+            done
+            echo "Warning: skipped ${name}"
+            return 0
           }
 
           # Let's Encrypt Root CAs
@@ -177,13 +182,16 @@ jobs:
             fetch_cert "gts-root-${ca}" "https://pki.goog/repo/certs/${ca}.pem"
           done
 
-          # Google Trust Services (GTS) Active Subordinate / Intermediate CAs
+          # Google Trust Services (GTS) Active Intermediate CAs with fallback URL
           for ca in we1 we2 we3 we4 we5 wr1 wr2 wr3 wr4 wr5; do
-            fetch_cert "gts-mid-${ca}" "https://i.pki.goog/${ca}.crt"
+            fetch_cert "gts-mid-${ca}" \
+              "https://i.pki.goog/${ca}.crt" \
+              "https://pki.goog/repo/certs/${ca}.pem"
           done
 
           test -s "${CERT_DIR}/le-isrg-root-x1.pem"
           test -s "${CERT_DIR}/gts-root-gtsr1.pem"
+          test -s "${CERT_DIR}/gts-mid-we1.pem"
           chmod 0644 "${CERT_DIR}"/*.pem
           rm -rf cert-tmp
 
@@ -194,9 +202,15 @@ jobs:
           DEPENDS=$(cd shlib-work && dpkg-shlibdeps -O --ignore-missing-info \
             -l"$PWD/../pkg-root/usr/lib" \
             -l"$PWD/../pkg-root/usr/lib/x86_64-linux-gnu" \
-            "${ELF_FILES[@]/#/$PWD/../}" | sed 's/^shlibs:Depends=//')
+            "${ELF_FILES[@]/#/$PWD/../}" | sed 's/^shlibs:Depends=//' || true)
           rm -rf shlib-work
-          echo "Resolved runtime Depends: ${DEPENDS}"
+
+          if [ -n "$DEPENDS" ]; then
+            FULL_DEPENDS="${DEPENDS}, ca-certificates, adduser"
+          else
+            FULL_DEPENDS="ca-certificates, adduser, libc6, libssl3t64, libsodium23, libreadline8t64, libncurses6, zlib1g"
+          fi
+          echo "Resolved runtime Depends: ${FULL_DEPENDS}"
 
           # 4. Build DEBIAN metadata and maintainer scripts
           mkdir -p pkg-root/DEBIAN
@@ -211,7 +225,7 @@ jobs:
           Section: net
           Priority: optional
           Installed-Size: ${INST_SIZE}
-          Depends: ${DEPENDS}, ca-certificates, adduser
+          Depends: ${FULL_DEPENDS}
           Conflicts: softether-common, softether-vpncmd, softether-vpnclient, softether-vpnbridge
           Provides: softether-common, softether-vpncmd
           Description: SoftEther VPN Server with least-privilege systemd and LE/GTS CAs
@@ -314,4 +328,4 @@ jobs:
             - Dedicated unprivileged user/group (softether)
             - Least-privilege systemd unit (CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW, CAP_NET_BROADCAST)
             - Auto-enable and start on install
-            - Pre-installed Let's Encrypt and Google Trust Services (GTS) Root & Intermediate CAs in /var/lib/softether/chain_certs/
+            - Pre-installed Let's Encrypt and Google Trust Services (GTS) Root and Intermediate CAs in /var/lib/softether/chain_certs/
