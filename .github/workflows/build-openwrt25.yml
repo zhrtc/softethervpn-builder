@@ -74,7 +74,7 @@ jobs:
               set -euo pipefail
               export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
-              [ ! -d ./scripts ] && ./setup.sh
+              [ -d ./scripts ] || ./setup.sh
 
               ./scripts/feeds update base packages
 
@@ -90,18 +90,17 @@ jobs:
 
               ./scripts/feeds install softethervpn5
 
-              # Disable global ALL/KMODS switches to prevent building thousands of unrelated kmods
-              cat << "EOF" > .config
-              CONFIG_ALL=n
-              CONFIG_ALL_KMODS=n
-              CONFIG_ALL_NONSHARED=n
-              CONFIG_AUTOREMOVE=n
-              CONFIG_SIGNED_PACKAGES=n
-              CONFIG_PACKAGE_softethervpn5-libs=m
-              CONFIG_PACKAGE_softethervpn5-server=m
-              CONFIG_PACKAGE_softethervpn5-bridge=m
-              CONFIG_PACKAGE_softethervpn5-client=m
-              EOF
+              # Write clean .config without heredoc indentation issues
+              printf "%s\n" \
+                "CONFIG_ALL=n" \
+                "CONFIG_ALL_KMODS=n" \
+                "CONFIG_ALL_NONSHARED=n" \
+                "CONFIG_AUTOREMOVE=n" \
+                "CONFIG_SIGNED_PACKAGES=n" \
+                "CONFIG_PACKAGE_softethervpn5-libs=m" \
+                "CONFIG_PACKAGE_softethervpn5-server=m" \
+                "CONFIG_PACKAGE_softethervpn5-bridge=m" \
+                "CONFIG_PACKAGE_softethervpn5-client=m" > .config
               make defconfig
 
               # Fast parallel build; fall back to single-thread verbose output on error
@@ -119,6 +118,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" owrt-work
           docker rmi -f "ghcr.io/openwrt/sdk:${{ matrix.sdk_tag }}" || true
           rm -f owrt-work/SoftEtherVPN-*.tar.gz
+          ls -lh owrt-work/out/
 
           mkdir -p dist
           if ! command -v zip >/dev/null 2>&1; then
