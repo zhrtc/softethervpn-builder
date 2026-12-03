@@ -42,7 +42,7 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Prepare source tarball and clean raw source
+      - name: Patch OQS disable flag, create source tarball, and clean raw source
         id: prep
         run: |
           COMMIT_SHORT=$(git -C softether-src rev-parse --short HEAD)
@@ -55,6 +55,28 @@ jobs:
           fi
           echo "commit_short=${COMMIT_SHORT}" >> "$GITHUB_OUTPUT"
           echo "owrt_ver=${OWRT_VER}" >> "$GITHUB_OUTPUT"
+
+          echo "=== src/Mayaqua/CMakeLists.txt (lines 1-70) ==="
+          sed -n '1,70p' softether-src/src/Mayaqua/CMakeLists.txt
+
+          python3 - << 'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("softether-src/src/Mayaqua/CMakeLists.txt")
+          s = p.read_text()
+          s_new, n = re.subn(
+              r'if\(([^\n]*OPENSSL_VERSION\s+VERSION_LESS[^\n]*)\)',
+              r'if(TRUE OR \1)',
+              s,
+              count=1,
+          )
+          if n > 0:
+              p.write_text(s_new)
+              print("Successfully disabled OQS in src/Mayaqua/CMakeLists.txt")
+          else:
+              print("Warning: OPENSSL_VERSION VERSION_LESS pattern not found")
+          PY
 
           mkdir -p owrt-work/out
           mv softether-src "SoftEtherVPN-${OWRT_VER}"
@@ -87,6 +109,14 @@ jobs:
               sed -i "s|^PKG_SOURCE:=.*|PKG_SOURCE:=SoftEtherVPN-\$(PKG_VERSION).tar.gz|" "$MK"
               sed -i "s|^PKG_HASH:=.*|PKG_HASH:=skip|" "$MK"
               sed -i "s|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=https://example.invalid/|" "$MK"
+
+              # Remove upstream OpenWrt OQS patch that conflicts with latest master
+              PATCH_OQS="feeds/packages/net/softethervpn5/patches/003-Mayaqua-build-allow-disabling-OQS.patch"
+              if [ -f "$PATCH_OQS" ]; then
+                echo "=== Removing conflicting patch: $PATCH_OQS ==="
+                cat "$PATCH_OQS"
+                rm -f "$PATCH_OQS"
+              fi
 
               ./scripts/feeds install softethervpn5
 
