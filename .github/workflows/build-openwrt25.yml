@@ -7,32 +7,39 @@ on:
         description: "Upstream branch, tag, or commit (default: master)"
         required: true
         default: "master"
+      openwrt_release:
+        description: "OpenWrt 25.12 SDK image release tag (default: 25.12.6)"
+        required: true
+        default: "25.12.6"
 
 permissions:
   contents: write
   actions: write
 
 jobs:
-  # ============================================================
-  # Job 1: Cross-compile OpenWrt 25.12 packages via official SDK
-  # ============================================================
   build-openwrt:
-    name: OpenWrt 25.12 (${{ matrix.name }})
+    name: OpenWrt ${{ inputs.openwrt_release }} (${{ matrix.name }})
     runs-on: ubuntu-26.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: x86_64
-            sdk_tag: x86-64-openwrt-25.12
+            sdk_target: x86-64
           - name: arm64
             # armsr-armv8 builds aarch64_generic packages compatible with most ARM64 routers.
-            # Replace if you need a specific sub-target, e.g. aarch64_cortex-a53-openwrt-25.12
-            sdk_tag: armsr-armv8-openwrt-25.12
+            # Replace if you need a specific sub-target, e.g. rockchip-armv8 or aarch64_cortex-a53
+            sdk_target: armsr-armv8
     outputs:
       commit_short: ${{ steps.prep.outputs.commit_short }}
 
     steps:
+      - name: Free unused runner disk space before pulling SDK image
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h /
+
       - name: Shallow checkout SoftEtherVPN with submodules
         uses: actions/checkout@v4
         with:
@@ -85,18 +92,23 @@ jobs:
           rm -rf "SoftEtherVPN-${OWRT_VER}"
           sudo chown -R 1000:1000 owrt-work
 
-      - name: Compile softethervpn5 inside OpenWrt 25.12 SDK container
+      - name: Compile softethervpn5 inside OpenWrt SDK container
         run: |
           OWRT_VER="${{ steps.prep.outputs.owrt_ver }}"
+          SDK_IMAGE="ghcr.io/openwrt/sdk:${{ matrix.sdk_target }}-${{ inputs.openwrt_release }}"
           docker run --rm \
             -e OWRT_VER="$OWRT_VER" \
             -v "${{ github.workspace }}/owrt-work:/work" \
-            "ghcr.io/openwrt/sdk:${{ matrix.sdk_tag }}" \
+            "$SDK_IMAGE" \
             bash -c '
               set -euo pipefail
               export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
-              [ -d ./scripts ] || ./setup.sh
+              if [ ! -d ./scripts ]; then
+                printf "%s\n" "timeout = 30" "tries = 5" "continue = on" "progress = dot:mega" > ~/.wgetrc
+                ./setup.sh
+                rm -f ~/.wgetrc
+              fi
 
               ./scripts/feeds update base packages
 
@@ -110,7 +122,6 @@ jobs:
               sed -i "s|^PKG_HASH:=.*|PKG_HASH:=skip|" "$MK"
               sed -i "s|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=https://example.invalid/|" "$MK"
 
-              # Remove upstream OpenWrt OQS patch that conflicts with latest master
               PATCH_OQS="feeds/packages/net/softethervpn5/patches/003-Mayaqua-build-allow-disabling-OQS.patch"
               if [ -f "$PATCH_OQS" ]; then
                 echo "=== Removing conflicting patch: $PATCH_OQS ==="
@@ -120,7 +131,6 @@ jobs:
 
               ./scripts/feeds install softethervpn5
 
-              # Write clean .config without heredoc indentation issues
               printf "%s\n" \
                 "CONFIG_ALL=n" \
                 "CONFIG_ALL_KMODS=n" \
@@ -133,7 +143,6 @@ jobs:
                 "CONFIG_PACKAGE_softethervpn5-client=m" > .config
               make defconfig
 
-              # Fast parallel build; fall back to single-thread verbose output on error
               make package/softethervpn5/compile -j"$(nproc)" || make package/softethervpn5/compile -j1 V=s
 
               find bin/packages -type f \( -name "softethervpn5*.apk" -o -name "softethervpn5*.ipk" \) -exec cp {} /work/out/ \;
@@ -146,7 +155,7 @@ jobs:
       - name: Zip packages and immediately purge Docker image and temp files
         run: |
           sudo chown -R "$(id -u):$(id -g)" owrt-work
-          docker rmi -f "ghcr.io/openwrt/sdk:${{ matrix.sdk_tag }}" || true
+          docker rmi -f "ghcr.io/openwrt/sdk:${{ matrix.sdk_target }}-${{ inputs.openwrt_release }}" || true
           rm -f owrt-work/SoftEtherVPN-*.tar.gz
           ls -lh owrt-work/out/
 
@@ -167,13 +176,11 @@ jobs:
           path: dist/softethervpn-openwrt25-${{ matrix.name }}.zip
           retention-days: 1
 
-  # ============================================================
-  # Job 2: Publish GitHub Release and delete Actions artifacts
-  # ============================================================
   release:
     name: Publish Release and Cleanup
     needs: build-openwrt
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
 
     steps:
       - name: Download zipped artifacts
@@ -186,12 +193,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "openwrt25-${{ needs.build-openwrt.outputs.commit_short }}-r${{ github.run_number }}"
-          name: "SoftEtherVPN (${{ inputs.ref }} @ ${{ needs.build-openwrt.outputs.commit_short }}) - OpenWrt 25.12"
+          name: "SoftEtherVPN (${{ inputs.ref }} @ ${{ needs.build-openwrt.outputs.commit_short }}) - OpenWrt ${{ inputs.openwrt_release }}"
           files: release-assets/*.zip
           generate_release_notes: false
           body: |
             Source: SoftEtherVPN/SoftEtherVPN (${{ inputs.ref }} @ ${{ needs.build-openwrt.outputs.commit_short }})
-            Target: OpenWrt 25.12 (.apk packages)
+            Target: OpenWrt ${{ inputs.openwrt_release }} (.apk packages)
 
             Included archives:
             - softethervpn-openwrt25-x86_64.zip
