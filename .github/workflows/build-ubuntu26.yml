@@ -1,0 +1,317 @@
+name: Build SoftEtherVPN (Ubuntu 26.04 amd64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream branch, tag, or commit (default: master)"
+        required: true
+        default: "master"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build-ubuntu:
+    name: Build All-in-One .deb (Ubuntu 26.04 amd64)
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: Install build dependencies and clean apt cache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build gcc g++ make pkgconf \
+            libssl-dev libsodium-dev libreadline-dev \
+            libncurses-dev zlib1g-dev dpkg-dev file curl openssl zip
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Shallow checkout SoftEtherVPN with submodules
+        uses: actions/checkout@v4
+        with:
+          repository: SoftEtherVPN/SoftEtherVPN
+          ref: ${{ inputs.ref }}
+          path: src
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Compute package version metadata
+        id: meta
+        working-directory: src
+        run: |
+          COMMIT_SHORT=$(git rev-parse --short HEAD)
+          RAW_REF="${{ inputs.ref }}"
+          CLEAN_REF="${RAW_REF#v}"
+          if [[ "$CLEAN_REF" =~ ^[0-9][0-9A-Za-z.+~-]*$ ]]; then
+            DEB_VER="${CLEAN_REF}-1"
+          else
+            DEB_VER="5.2.9999+$(date -u +%Y%m%d).${COMMIT_SHORT}-1"
+          fi
+          echo "commit_short=${COMMIT_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "deb_ver=${DEB_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure and build with CMake
+        run: |
+          cmake -S src -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_LIBEXECDIR=libexec \
+            -DSE_PIDDIR=/run/softether \
+            -DSE_LOGDIR=/var/log/softether \
+            -DSE_DBDIR=/var/lib/softether
+          cmake --build build --parallel
+
+      - name: Stage binaries, hardened systemd unit, CA certs, and maintainer scripts
+        run: |
+          rm -rf pkg-root
+          DESTDIR="$PWD/pkg-root" cmake --install build
+          test -x pkg-root/usr/libexec/softether/vpnserver/vpnserver
+
+          # Remove upstream default root-privileged systemd units
+          rm -f pkg-root/lib/systemd/system/softether-*.service
+          rm -f pkg-root/usr/lib/systemd/system/softether-*.service
+
+          # 1. Install least-privilege non-root systemd unit
+          mkdir -p pkg-root/usr/lib/systemd/system
+          cat << 'EOF' > pkg-root/usr/lib/systemd/system/softether-vpnserver.service
+          [Unit]
+          Description=SoftEther VPN Server (Least-Privilege Non-Root)
+          After=network-online.target
+          Wants=network-online.target
+          ConditionPathExists=!/usr/libexec/softether/vpnserver/do_not_run
+
+          [Service]
+          Type=exec
+          ExecStart=/usr/libexec/softether/vpnserver/vpnserver execsvc
+          Restart=on-failure
+          RestartSec=5s
+          TimeoutStopSec=30s
+
+          # Dedicated unprivileged system account
+          User=softether
+          Group=softether
+          WorkingDirectory=/var/lib/softether
+
+          # Managed runtime, state, and log directories
+          RuntimeDirectory=softether
+          RuntimeDirectoryMode=0750
+          StateDirectory=softether
+          StateDirectoryMode=0750
+          LogsDirectory=softether
+          LogsDirectoryMode=0750
+
+          # Minimal capabilities for TAP devices, local bridge, and ports < 1024
+          CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_BROADCAST
+          AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_BROADCAST
+
+          # Filesystem and device sandboxing
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+          PrivateDevices=false
+          DevicePolicy=closed
+          DeviceAllow=/dev/net/tun rw
+          UMask=0027
+
+          # Kernel and syscall hardening
+          ProtectKernelTunables=true
+          ProtectKernelModules=true
+          ProtectKernelLogs=true
+          ProtectControlGroups=true
+          ProtectClock=true
+          ProtectHostname=true
+          RestrictNamespaces=true
+          RestrictRealtime=true
+          RestrictSUIDSGID=true
+          LockPersonality=true
+          RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+          SystemCallArchitectures=native
+          SystemCallFilter=@system-service
+          SystemCallFilter=~@mount @swap @module @reboot @obsolete @debug @cpu-emulation
+
+          # Resource limits
+          LimitNOFILE=1048576
+          TasksMax=infinity
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          chmod 0644 pkg-root/usr/lib/systemd/system/softether-vpnserver.service
+
+          # 2. Fetch and verify Let's Encrypt and Google GTS Root + Intermediate CAs
+          #    SoftEther loads one X.509 certificate per file from <SE_DBDIR>/chain_certs/
+          CERT_DIR="$PWD/pkg-root/var/lib/softether/chain_certs"
+          mkdir -p "$CERT_DIR" "$PWD/pkg-root/var/log/softether" cert-tmp
+
+          fetch_cert() {
+            local name="$1"
+            local url="$2"
+            local tmp="cert-tmp/${name}.raw"
+            local out="${CERT_DIR}/${name}.pem"
+            if curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$tmp"; then
+              if grep -q "BEGIN CERTIFICATE" "$tmp"; then
+                openssl x509 -in "$tmp" -out "$out"
+              else
+                openssl x509 -inform der -in "$tmp" -out "$out"
+              fi
+              echo "Packed cert ${name}.pem: $(openssl x509 -in "$out" -noout -subject -enddate | tr '\n' ' ')"
+            else
+              echo "Warning: skipped ${name} (${url})"
+            fi
+          }
+
+          # Let's Encrypt Root CAs
+          fetch_cert "le-isrg-root-x1" "https://letsencrypt.org/certs/isrgrootx1.pem"
+          fetch_cert "le-isrg-root-x2" "https://letsencrypt.org/certs/isrg-root-x2.pem"
+
+          # Let's Encrypt Active Intermediate CAs (E5-E9 ECDSA, R10-R14 RSA)
+          for ca in e5 e6 e7 e8 e9 r10 r11 r12 r13 r14; do
+            fetch_cert "le-${ca}" "https://letsencrypt.org/certs/2024/${ca}.pem"
+          done
+
+          # Google Trust Services (GTS) Root CAs
+          for ca in gtsr1 gtsr2 gtsr3 gtsr4 gsr4; do
+            fetch_cert "gts-root-${ca}" "https://pki.goog/repo/certs/${ca}.pem"
+          done
+
+          # Google Trust Services (GTS) Active Subordinate / Intermediate CAs
+          for ca in we1 we2 we3 we4 we5 wr1 wr2 wr3 wr4 wr5; do
+            fetch_cert "gts-mid-${ca}" "https://i.pki.goog/${ca}.crt"
+          done
+
+          test -s "${CERT_DIR}/le-isrg-root-x1.pem"
+          test -s "${CERT_DIR}/gts-root-gtsr1.pem"
+          chmod 0644 "${CERT_DIR}"/*.pem
+          rm -rf cert-tmp
+
+          # 3. Compute exact Ubuntu 26.04 runtime shared library dependencies
+          mkdir -p shlib-work/debian
+          touch shlib-work/debian/control
+          mapfile -t ELF_FILES < <(find pkg-root -type f -exec sh -c 'file -b "$1" | grep -q ELF' _ {} \; -print)
+          DEPENDS=$(cd shlib-work && dpkg-shlibdeps -O --ignore-missing-info \
+            -l"$PWD/../pkg-root/usr/lib" \
+            -l"$PWD/../pkg-root/usr/lib/x86_64-linux-gnu" \
+            "${ELF_FILES[@]/#/$PWD/../}" | sed 's/^shlibs:Depends=//')
+          rm -rf shlib-work
+          echo "Resolved runtime Depends: ${DEPENDS}"
+
+          # 4. Build DEBIAN metadata and maintainer scripts
+          mkdir -p pkg-root/DEBIAN
+          INST_SIZE=$(du -sk pkg-root | cut -f1)
+          DEB_VER="${{ steps.meta.outputs.deb_ver }}"
+
+          cat << EOF > pkg-root/DEBIAN/control
+          Package: softether-vpnserver
+          Version: ${DEB_VER}
+          Architecture: amd64
+          Maintainer: Self-Built CI <noreply@github.com>
+          Section: net
+          Priority: optional
+          Installed-Size: ${INST_SIZE}
+          Depends: ${DEPENDS}, ca-certificates, adduser
+          Conflicts: softether-common, softether-vpncmd, softether-vpnclient, softether-vpnbridge
+          Provides: softether-common, softether-vpncmd
+          Description: SoftEther VPN Server with least-privilege systemd and LE/GTS CAs
+           Custom Ubuntu 26.04 amd64 build of SoftEtherVPN configured to run under
+           an unprivileged system user with minimal Linux capabilities, bundled with
+           Let's Encrypt and Google Trust Services Root and Intermediate CA certs.
+          EOF
+
+          cat << 'EOF' > pkg-root/DEBIAN/postinst
+          #!/bin/sh
+          set -e
+
+          if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
+              ldconfig
+
+              if ! getent group softether >/dev/null 2>&1; then
+                  groupadd --system softether
+              fi
+              if ! getent passwd softether >/dev/null 2>&1; then
+                  useradd --system --gid softether --home-dir /var/lib/softether \
+                      --shell /usr/sbin/nologin --comment "SoftEther VPN Server" softether
+              fi
+
+              mkdir -p /var/lib/softether/chain_certs /var/log/softether
+              chown -R softether:softether /var/lib/softether /var/log/softether
+              chmod 0750 /var/lib/softether /var/lib/softether/chain_certs /var/log/softether
+              find /var/lib/softether/chain_certs -maxdepth 1 -type f -name '*.pem' -exec chmod 0640 {} +
+
+              if [ -d /run/systemd/system ]; then
+                  systemctl daemon-reload
+                  systemctl enable softether-vpnserver.service
+                  systemctl restart softether-vpnserver.service
+              fi
+          fi
+
+          exit 0
+          EOF
+
+          cat << 'EOF' > pkg-root/DEBIAN/prerm
+          #!/bin/sh
+          set -e
+
+          if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+              systemctl stop softether-vpnserver.service || true
+              systemctl disable softether-vpnserver.service || true
+          fi
+
+          exit 0
+          EOF
+
+          cat << 'EOF' > pkg-root/DEBIAN/postrm
+          #!/bin/sh
+          set -e
+
+          if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+              ldconfig
+              if [ -d /run/systemd/system ]; then
+                  systemctl daemon-reload || true
+              fi
+          fi
+
+          if [ "$1" = "purge" ]; then
+              rm -rf /var/lib/softether /var/log/softether /run/softether
+              if getent passwd softether >/dev/null 2>&1; then
+                  userdel softether || true
+              fi
+              if getent group softether >/dev/null 2>&1; then
+                  groupdel softether || true
+              fi
+          fi
+
+          exit 0
+          EOF
+
+          chmod 0644 pkg-root/DEBIAN/control
+          chmod 0755 pkg-root/DEBIAN/postinst pkg-root/DEBIAN/prerm pkg-root/DEBIAN/postrm
+
+      - name: Build final .deb, zip it, and clean intermediate build files
+        run: |
+          mkdir -p dist
+          DEB_VER="${{ steps.meta.outputs.deb_ver }}"
+          DEB_FILE="dist/softether-vpnserver_${DEB_VER}_amd64.deb"
+          dpkg-deb --root-owner-group --build pkg-root "$DEB_FILE"
+          dpkg-deb --info "$DEB_FILE"
+          zip -9 -j dist/softethervpn-ubuntu26-amd64.zip "$DEB_FILE"
+          rm -rf build src pkg-root "$DEB_FILE"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "ubuntu26-${{ steps.meta.outputs.commit_short }}-r${{ github.run_number }}"
+          name: "SoftEtherVPN (${{ inputs.ref }} @ ${{ steps.meta.outputs.commit_short }}) - Ubuntu 26.04"
+          files: dist/softethervpn-ubuntu26-amd64.zip
+          generate_release_notes: false
+          body: |
+            Source: SoftEtherVPN/SoftEtherVPN (${{ inputs.ref }} @ ${{ steps.meta.outputs.commit_short }})
+            Target: Ubuntu 26.04 Server (amd64)
+
+            Features bundled inside the .deb package:
+            - Dedicated unprivileged user/group (softether)
+            - Least-privilege systemd unit (CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW, CAP_NET_BROADCAST)
+            - Auto-enable and start on install
+            - Pre-installed Let's Encrypt and Google Trust Services (GTS) Root & Intermediate CAs in /var/lib/softether/chain_certs/
